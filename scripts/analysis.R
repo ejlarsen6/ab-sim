@@ -79,3 +79,14 @@ master_pitch_log |>
   count(count_before, pitch_type) |> 
   group_by(count_before) |> 
   mutate(pct = n / sum(n))
+
+benchmark_snapshot <- list(
+  pitcher_id = sample_pitcher_id,
+  lineup_batter_ids = cubs_lineup, 
+  n_sims = N_SIMS, 
+  runs_vector = runs_vector, 
+  end_ab_results = end_ab_results,
+  pa_rates = prop.table(table(end_ab_results$pa_result))
+)
+
+write_rds(benchmark_snapshot, "outputs/half_inning_benchmark_2026.rds")
