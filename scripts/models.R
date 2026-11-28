@@ -45,7 +45,7 @@ stage1_models <- map(set_names(stage1_outcomes), function(out_name) {
   
   tryCatch({
     glmmTMB(
-      target ~ count_state + pitch_type + (1 | pitcher),
+      target ~ count_state + pitch_type + (1 | pitcher) + (1 | batter),
       data = df_train,
       family = binomial(link = "logit"),
       control = glmmTMBControl(optCtrl = list(iter.max = 500, eval.max = 500), profile = TRUE)
@@ -71,7 +71,7 @@ stage2_models <- map(set_names(bip_outcomes), function(bip_name) {
   
   tryCatch({
     glmmTMB(
-      target ~ count_state + pitch_type + (1 | pitcher),
+      target ~ count_state + pitch_type + (1 | pitcher) + (1 | batter),
       data = df_train,
       family = binomial(link = "logit"),
       control = glmmTMBControl(optCtrl = list(iter.max = 500, eval.max = 500), profile = TRUE)

@@ -20,7 +20,7 @@ predict_normalized <- function(models_list, newdata) {
   return(norm_preds)
 }
 
-build_matchup_cache <- function(pitcher_id, pitch_choice_models, stage1_models, stage2_models, ref_data, common_pitches) {
+build_matchup_cache <- function(pitcher_id, lineup_batter_ids, pitch_choice_models, stage1_models, stage2_models, ref_data, common_pitches) {
   
   pitcher_pitches <- ref_data |> 
     filter(pitcher == pitcher_id) |> 
@@ -33,11 +33,13 @@ build_matchup_cache <- function(pitcher_id, pitch_choice_models, stage1_models, 
   # Pitch Choice Grid
   pitch_grid <- expand_grid(
     count_state = count_states,
-    pitcher = pitcher_id
+    pitcher = pitcher_id,
+    batter = unique(lineup_batter_ids)
   ) |> 
     mutate(
       count_state = factor(count_state, levels = count_states),
-      pitcher = factor(pitcher)
+      pitcher = factor(pitcher),
+      batter = factor(batter)
     )
   
   raw_pitch_preds <- map_dfc(names(pitch_choice_models), function(mod_name) {
@@ -59,13 +61,16 @@ build_matchup_cache <- function(pitcher_id, pitch_choice_models, stage1_models, 
   stage1_grid <- expand_grid(
     count_state = count_states,
     pitch_type = valid_pitches,
-    pitcher = pitcher_id
+    pitcher = pitcher_id, 
+    batter = unique(lineup_batter_ids)
   ) |> 
     mutate(
       count_state = factor(count_state, levels = count_states),
       pitch_type = factor(pitch_type, levels = common_pitches),
       pitcher = factor(pitcher)
     )
+  message("nrow(stage1_grid): ", nrow(stage1_grid))
+  print(map_int(stage2_models, ~ length(predict(.x, newdata = stage1_grid, type = "response", allow.new.levels = TRUE))))
   
   raw_s1 <- map_dfc(names(stage1_models), function(m) {
     preds <- predict(stage1_models[[m]], newdata = stage1_grid, type = "response", allow.new.levels = TRUE)
@@ -128,7 +133,7 @@ simulate_at_bat <- function(cache, common_pitches, batter_id) {
     
     # Pitch Result
     s1_match <- cache$stage1 |> 
-      filter(count_state == count_str, pitch_type == curr_pitch)
+      filter(count_state == count_str, pitch_type == curr_pitch, batter == batter_id)
     
     valid_s1_cols <- intersect(stage1_list, colnames(s1_match))
     
@@ -163,7 +168,7 @@ simulate_at_bat <- function(cache, common_pitches, batter_id) {
     } else if (s1_sampled == "in_play") {
       # Stage 2: Batted-Ball Sub-Model
       s2_match <- cache$stage2 |> 
-        filter(count_state == count_str, pitch_type == curr_pitch)
+        filter(count_state == count_str, pitch_type == curr_pitch, batter == batter_id)
       
       valid_s2_cols <- intersect(stage2_list, colnames(s2_match))
       
