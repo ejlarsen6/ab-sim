@@ -61,35 +61,54 @@ test_lineups  <- list(
 
 stability_summary <- map_dfr(test_pitchers, function(p_name) {
   p_id <- get_player_id(p_name)
-  cache <- build_matchup_cache(
-    pitcher_id = p_id,
-    pitch_choice_models = pitch_choice_models,
-    lineup_batter_ids = cubs_lineup,
-    stage1_models = stage1_models,
-    stage2_models = stage2_models,
-    ref_data = pitch_data_filtered,
-    common_pitches = common_pitches
-  )
   
   map_dfr(names(test_lineups), function(team_abbr) {
+    current_lineup <- test_lineups[[team_abbr]]
+    
+    cache <- build_matchup_cache(
+      pitcher_id = p_id,
+      lineup_batter_ids = current_lineup,
+      pitch_choice_models = pitch_choice_models,
+      stage1_models = stage1_models,
+      stage2_models = stage2_models,
+      ref_data = pitch_data_filtered,
+      common_pitches = common_pitches
+    )
+    
     set.seed(2026)
     sim_out <- map(1:N_SIMS, ~ simulate_half_inning(
       pitcher_cache = cache,
       common_pitches = common_pitches,
-      lineup_batter_ids = test_lineups[[team_abbr]]
+      lineup_batter_ids = current_lineup
     ))
     
     r_vec <- map_dbl(sim_out, "runs")
     end_pa <- map_dfr(sim_out, "log") |> filter(pa_result != "In_Progress")
     
+    # Component counts
+    pa  <- nrow(end_pa)
+    bb  <- sum(end_pa$pa_result == "Walk")
+    k   <- sum(end_pa$pa_result == "Strikeout")
+    h1b <- sum(end_pa$pa_result == "Single")
+    h2b <- sum(end_pa$pa_result == "Double")
+    h3b <- sum(end_pa$pa_result == "Triple")
+    hr  <- sum(end_pa$pa_result == "Home_Run")
+    
+    hits <- h1b + h2b + h3b + hr
+    ab   <- pa - bb
+    tb   <- h1b + (2 * h2b) + (3 * h3b) + (4 * hr)
+    
     tibble(
-      pitcher = p_name,
-      lineup  = team_abbr,
-      mean_runs = mean(r_vec),
-      zero_run_pct = mean(r_vec == 0),
-      k_pct  = mean(end_pa$pa_result == "Strikeout"),
-      bb_pct = mean(end_pa$pa_result == "Walk"),
-      hit_share_pa = mean(end_pa$pa_result %in% c("Single", "Double", "Triple", "Home_Run"))
+      pitcher      = p_name,
+      lineup       = team_abbr,
+      mean_runs    = round(mean(r_vec), 3),
+      zero_run_pct = round(mean(r_vec == 0), 3),
+      k_pct        = round(k / pa, 3),
+      bb_pct       = round(bb / pa, 3),
+      BA           = round(hits / ab, 3),
+      OBP          = round((hits + bb) / pa, 3),
+      SLG          = round(tb / ab, 3),
+      OPS          = round(((hits + bb) / pa) + (tb / ab), 3)
     )
   })
 })
@@ -118,8 +137,92 @@ pitcher_effects_wide <- pitcher_effects_long |>
 
 pitcher_summary_table <- pitcher_effects_wide |>
   left_join(players, by = c("pitcher" = "key_mlbam")) |>
-select(sample_pitcher_id, name_full, everything())
+select(pitcher, name_full, everything())
 
 pitcher_summary_table |> 
        filter(!is.na(name_full)) |> 
        head()
+
+away_id <- get_player_id("Mason Adams")
+home_id <- get_player_id("Jacob Misiorowski")
+home_team <- "MIL"
+away_team <- "COL"
+away_lineup <- get_team_lineup(away_team, pitch_data_filtered)
+home_lineup <- get_team_lineup(home_team, pitch_data_filtered)
+
+# Away_pitcher faces home_lineup, home_pitcher faces away_lineup
+away_p_cache <- build_matchup_cache(away_id, home_lineup, pitch_choice_models, stage1_models, stage2_models, pitch_data_filtered, common_pitches)
+home_p_cache <- build_matchup_cache(home_id, away_lineup, pitch_choice_models, stage1_models, stage2_models, pitch_data_filtered, common_pitches)
+
+set.seed(2026)
+games <- map(1:500, ~ simulate_full_game(
+  away_pitcher_cache = away_p_cache,
+  home_pitcher_cache = home_p_cache,
+  away_lineup_ids    = away_lineup,
+  home_lineup_ids    = home_lineup,
+  common_pitches     = common_pitches
+))
+
+tibble(
+  home_win_pct  = mean(map_chr(games, "winner") == "Home"),
+  avg_away_runs = mean(map_dbl(games, "away_runs")),
+  avg_home_runs = mean(map_dbl(games, "home_runs")),
+  extra_inn_pct = mean(map_dbl(games, "innings_played") > 9),
+  walkoff_pct   = mean(map_lgl(games, "walkoff"))
+)
+
+diffs <- map_dbl(games, "home_runs") - map_dbl(games, "away_runs")
+home_scores <- tibble(
+  team = home_team,
+  score = map_dbl(games, "home_runs")
+)
+away_scores <- tibble(
+  team = away_team,
+  score = map_dbl(games, "away_runs")
+)
+total_results <-
+  bind_rows(home_scores, away_scores)
+
+ggplot(total_results, aes(x = score, color = team)) + geom_density()
+
+baseline_cache <- build_matchup_cache(
+  pitcher_id = sample_pitcher_id, 
+  lineup_batter_ids = get_team_lineup("ATH", pitch_data),
+  pitch_choice_models = pitch_choice_models, 
+  stage1_models = stage1_models, 
+  stage2_models = stage2_models, 
+  ref_data = pitch_data_filtered, 
+  common_pitches = common_pitches,
+  baseline = TRUE
+)
+
+baseline_half_innings <- map(1:1000, ~ simulate_half_inning(
+  pitcher_cache = baseline_cache,
+  common_pitches = common_pitches,
+  lineup_batter_ids = get_team_lineup("ATH", pitch_data)
+))
+
+baseline_ab_log <- map_dfr(baseline_half_innings, "log")
+
+baseline_ab_log |> 
+  filter(pa_result != "In_Progress") |> 
+  summarize(
+    AB = n(),
+    Hits = sum(case_when(
+      pa_result %in% c("Single", "Double", "Triple", "Home_Run") ~ 1,
+      TRUE ~ 0)),
+    TB = sum(case_when(
+      pa_result == "Single" ~ 1,
+      pa_result == "Double" ~ 2,
+      pa_result == "Triple" ~ 3,
+      pa_result == "Home_Run" ~ 4,
+      TRUE ~ 0
+    )),
+    SLG = TB / AB,
+    OBP = sum(case_when(
+      pa_result %in% c("Single", "Double", "Triple", "Home_Run", "Walk") ~ 1,
+      TRUE ~ 0
+    )) / AB,
+    OPS = OBP + SLG,
+  )
+

@@ -20,76 +20,97 @@ predict_normalized <- function(models_list, newdata) {
   return(norm_preds)
 }
 
-build_matchup_cache <- function(pitcher_id, lineup_batter_ids, pitch_choice_models, stage1_models, stage2_models, ref_data, common_pitches) {
-  
-  pitcher_pitches <- ref_data |> 
-    filter(pitcher == pitcher_id) |> 
-    pull(pitch_type) |> 
-    unique()
-  
-  valid_pitches <- intersect(pitcher_pitches, common_pitches)
-  if (length(valid_pitches) == 0) valid_pitches <- common_pitches
+build_matchup_cache <- function(
+    pitcher_id,
+    lineup_batter_ids,
+    pitch_choice_models,
+    stage1_models,
+    stage2_models,
+    ref_data,
+    common_pitches,
+    baseline = FALSE
+) {
+  re_spec   <- if (baseline) NA else NULL
+  allow_new <- !baseline
   
   # Pitch Choice Grid
   pitch_grid <- expand_grid(
     count_state = count_states,
-    pitcher = pitcher_id,
-    batter = unique(lineup_batter_ids)
-  ) |> 
+    pitcher     = pitcher_id
+  ) |>
     mutate(
       count_state = factor(count_state, levels = count_states),
-      pitcher = factor(pitcher),
-      batter = factor(batter)
+      pitcher     = factor(pitcher)
     )
   
-  raw_pitch_preds <- map_dfc(names(pitch_choice_models), function(mod_name) {
-    mod <- pitch_choice_models[[mod_name]]
-    preds <- tryCatch({
-      predict(mod, newdata = pitch_grid, type = "response", allow.new.levels = TRUE)
-    }, error = function(e) {
-      predict(mod, newdata = pitch_grid, type = "response", re.form = NA)
-    })
-    tibble(!!mod_name := as.numeric(preds))
+  raw_pitch_preds <- map_dfc(names(pitch_choice_models), function(pt) {
+    mod <- pitch_choice_models[[pt]]
+    preds <- if (inherits(mod, "glmmTMB")) {
+      predict(mod, newdata = pitch_grid, type = "response", re.form = re_spec, allow.new.levels = allow_new)
+    } else {
+      predict(mod, newdata = pitch_grid, type = "response")
+    }
+    tibble(!!pt := as.numeric(preds))
   })
   
-  pitch_row_sums <- rowSums(raw_pitch_preds)
-  pitch_row_sums[pitch_row_sums == 0] <- 1
-  norm_pitch_preds <- raw_pitch_preds |> mutate(across(everything(), ~ .x / pitch_row_sums))
-  pitch_cache <- bind_cols(pitch_grid, norm_pitch_preds)
+  # Mask to pitcher's personal arsenal when not a league baseline
+  if (!baseline) {
+    thrown_pitches <- ref_data |>
+      filter(pitcher == pitcher_id) |>
+      pull(pitch_type) |>
+      unique()
+    
+    raw_pitch_preds <- raw_pitch_preds |>
+      mutate(across(everything(), ~ ifelse(cur_column() %in% thrown_pitches, .x, 0)))
+  }
   
-  # Stages 1 & 2 Outcome Grid
+  pitch_choice_df <- bind_cols(pitch_grid, raw_pitch_preds) |>
+    pivot_longer(cols = all_of(names(pitch_choice_models)), names_to = "pitch_type", values_to = "raw_prob") |>
+    group_by(count_state, pitcher) |>
+    mutate(prob = raw_prob / sum(raw_prob)) |>
+    ungroup() |>
+    select(count_state, pitcher, pitch_type, prob)
+  
+  # Stage 1 & Stage 2 Outcome Grid
   stage1_grid <- expand_grid(
     count_state = count_states,
-    pitch_type = valid_pitches,
-    pitcher = pitcher_id, 
-    batter = unique(lineup_batter_ids)
-  ) |> 
+    pitch_type  = common_pitches,
+    pitcher     = pitcher_id,
+    batter      = unique(lineup_batter_ids)
+  ) |>
     mutate(
       count_state = factor(count_state, levels = count_states),
-      pitch_type = factor(pitch_type, levels = common_pitches),
-      pitcher = factor(pitcher)
+      pitch_type  = factor(pitch_type, levels = common_pitches),
+      pitcher     = factor(pitcher),
+      batter      = factor(batter)
     )
-  message("nrow(stage1_grid): ", nrow(stage1_grid))
-  print(map_int(stage2_models, ~ length(predict(.x, newdata = stage1_grid, type = "response", allow.new.levels = TRUE))))
   
   raw_s1 <- map_dfc(names(stage1_models), function(m) {
-    preds <- predict(stage1_models[[m]], newdata = stage1_grid, type = "response", allow.new.levels = TRUE)
+    preds <- predict(
+      stage1_models[[m]],
+      newdata = stage1_grid,
+      type = "response",
+      re.form = re_spec,
+      allow.new.levels = allow_new
+    )
     tibble(!!m := as.numeric(preds))
   })
-  s1_sums <- rowSums(raw_s1); s1_sums[s1_sums == 0] <- 1
-  stage1_cache <- bind_cols(stage1_grid, raw_s1 |> mutate(across(everything(), ~ .x / s1_sums)))
   
   raw_s2 <- map_dfc(names(stage2_models), function(m) {
-    preds <- predict(stage2_models[[m]], newdata = stage1_grid, type = "response", allow.new.levels = TRUE)
+    preds <- predict(
+      stage2_models[[m]],
+      newdata = stage1_grid,
+      type = "response",
+      re.form = re_spec,
+      allow.new.levels = allow_new
+    )
     tibble(!!m := as.numeric(preds))
   })
-  s2_sums <- rowSums(raw_s2); s2_sums[s2_sums == 0] <- 1
-  stage2_cache <- bind_cols(stage1_grid, raw_s2 |> mutate(across(everything(), ~ .x / s2_sums)))
   
   list(
-    pitch = pitch_cache,
-    stage1 = stage1_cache,
-    stage2 = stage2_cache
+    pitch_choice = pitch_choice_df,
+    stage1       = bind_cols(stage1_grid, raw_s1),
+    stage2       = bind_cols(stage1_grid, raw_s2)
   )
 }
 
@@ -133,7 +154,8 @@ simulate_at_bat <- function(cache, common_pitches, batter_id) {
     
     # Pitch Result
     s1_match <- cache$stage1 |> 
-      filter(count_state == count_str, pitch_type == curr_pitch, batter == batter_id)
+      filter(count_state == count_str, pitch_type == curr_pitch, 
+             as.character(batter) == as.character(batter_id))
     
     valid_s1_cols <- intersect(stage1_list, colnames(s1_match))
     
@@ -168,7 +190,8 @@ simulate_at_bat <- function(cache, common_pitches, batter_id) {
     } else if (s1_sampled == "in_play") {
       # Stage 2: Batted-Ball Sub-Model
       s2_match <- cache$stage2 |> 
-        filter(count_state == count_str, pitch_type == curr_pitch, batter == batter_id)
+        filter(count_state == count_str, pitch_type == curr_pitch, 
+               as.character(batter) == as.character(batter_id))
       
       valid_s2_cols <- intersect(stage2_list, colnames(s2_match))
       
@@ -222,48 +245,81 @@ simulate_at_bat <- function(cache, common_pitches, batter_id) {
   }
 }
 
-simulate_half_inning <- function(pitcher_cache, common_pitches, lineup_batter_ids = 1:9) {
-  outs <- 0
-  runs <- 0
-  bases <- c(0, 0, 0)
-  batter_idx <- 1
-  pa_counter <- 1
-  inning_logs <- list()
+simulate_half_inning <- function(
+    pitcher_cache,
+    common_pitches,
+    lineup_batter_ids,
+    batter_idx = 1L,
+    walkoff_target = Inf,
+    initial_bases = c(0L, 0L, 0L)
+    ) {
+  outs  <- 0L
+  runs  <- 0L
+  bases <- as.integer(initial_bases) # c(1B, 2B, 3B)
+  n_batters <- length(lineup_batter_ids)
+  pitch_logs <- list()
+  pa_counter <- 0L
   
-  while (outs < 3) {
-    current_batter_id <- lineup_batter_ids[((batter_idx - 1) %% length(lineup_batter_ids)) + 1]
+  while (outs < 3 && runs < walkoff_target) {
+    curr_batter_id <- lineup_batter_ids[batter_idx]
+    pa_counter <- pa_counter + 1
     
-    ab_result <- simulate_at_bat(pitcher_cache, common_pitches, current_batter_id)
-    event <- ab_result$event
-    
-    pa_log <- ab_result$log |> mutate(pa_number = pa_counter, outs_before = outs)
-    inning_logs[[pa_counter]] <- pa_log
+    ab_res <- simulate_at_bat(
+      cache  = pitcher_cache,
+      common_pitches = common_pitches,
+      batter_id      = curr_batter_id
+    )
+    batter_idx <- if (batter_idx >= n_batters) 1L else batter_idx + 1L
+    outcome <- ab_res$event
+    runs_on_play <- 0L
     
     # Base running & scoring logic
-    if (event == "Walk") {
-      if (bases[1] == 0) bases[1] <- 1
-      else if (bases[2] == 0) bases[2] <- 1
-      else if (bases[3] == 0) bases[3] <- 1
-      else runs <- runs + 1
-    } else if (event == "Single") {
-      runs <- runs + bases[3]; bases[3] <- bases[2]; bases[2] <- bases[1]; bases[1] <- 1
-    } else if (event == "Double") {
-      runs <- runs + bases[3] + bases[2]; bases[3] <- bases[1]; bases[2] <- 1; bases[1] <- 0
-    } else if (event == "Triple") {
-      runs <- runs + sum(bases); bases[3] <- 1; bases[2] <- 0; bases[1] <- 0
-    } else if (event == "Home_Run") {
-      runs <- runs + sum(bases) + 1; bases <- c(0, 0, 0)
-    } else if (event %in% c("Strikeout", "Field_Out")) {
-      outs <- outs + 1
+    if (outcome %in% c("Strikeout", "Field_Out")) {
+      outs <- outs + 1L
+      
+    } else if (outcome == "Walk") {
+      # Force-advance occupied bases only
+      if (bases[1] == 1L) {
+        if (bases[2] == 1L) {
+          if (bases[3] == 1L) runs_on_play <- runs_on_play + 1L
+          bases[3] <- 1L
+        }
+        bases[2] <- 1L
+      }
+      bases[1] <- 1L
+      
+    } else if (outcome == "Single") {
+      # Standard station-to-station + 2B scores on single
+      runs_on_play <- bases[3] + bases[2]
+      bases <- c(1L, bases[1], 0L)
+      
+    } else if (outcome == "Double") {
+      runs_on_play <- bases[3] + bases[2] + bases[1]
+      bases <- c(0L, 1L, 0L)
+      
+    } else if (outcome == "Triple") {
+      runs_on_play <- bases[3] + bases[2] + bases[1]
+      bases <- c(0L, 0L, 1L)
+      
+    } else if (outcome == "Home_Run") {
+      runs_on_play <- bases[3] + bases[2] + bases[1] + 1L
+      bases <- c(0L, 0L, 0L)
     }
     
-    batter_idx <- batter_idx + 1
-    pa_counter <- pa_counter + 1
+    runs <- runs + runs_on_play
+    
+    pitch_logs[[pa_counter]] <- ab_res$log |>
+      mutate(
+        batter_id = curr_batter_id,
+        runs_scored_on_play = runs_on_play
+      )
   }
   
   list(
-    runs = runs,
-    log  = bind_rows(inning_logs)
+    runs            = runs,
+    next_batter_idx = batter_idx,
+    walkoff         = (runs >= walkoff_target),
+    log             = bind_rows(pitch_logs)
   )
 }
 
@@ -300,6 +356,92 @@ get_team_lineup <- function(team_abbr, ref_data, n = 9) {
     warning(paste("Warning: Only found", length(lineup_ids), "unique batters for team abbreviation:", team_abbr))
   }
   
-  return(lineup_ids)
+  return(as.numeric(as.character(lineup_ids)))
+}
+
+simulate_full_game <- function(
+    away_pitcher_cache,
+    home_pitcher_cache,
+    away_lineup_ids,
+    home_lineup_ids,
+    common_pitches,
+    extra_inning_runner = TRUE,
+    max_innings = 20L
+) {
+  away_runs <- 0L
+  home_runs <- 0L
+  away_batter_idx <- 1L
+  home_batter_idx <- 1L
+  
+  inning <- 1L
+  is_walkoff <- FALSE
+  game_logs <- list()
+  frame_counter <- 0L
+  
+  while (inning <= max_innings) {
+    start_bases <- if (inning >= 10L && extra_inning_runner) c(0L, 1L, 0L) else c(0L, 0L, 0L)
+    
+    # --- TOP HALF ---
+    top_res <- simulate_half_inning(
+      pitcher_cache     = home_pitcher_cache, # Home team pitches
+      common_pitches    = common_pitches,
+      lineup_batter_ids = away_lineup_ids,
+      batter_idx        = away_batter_idx,
+      walkoff_target    = Inf, # Can't walk off in top half of inning
+      initial_bases     = start_bases
+    )
+    
+    away_runs <- away_runs + top_res$runs
+    away_batter_idx <- top_res$next_batter_idx
+    frame_counter <- frame_counter + 1L
+    
+    game_logs[[frame_counter]] <- top_res$log |>
+      mutate(inning = inning, half = "Top", .before = 1)
+    
+    # Skip bottom of the 9th if home team already leads
+    if (inning >= 9L && home_runs > away_runs) {
+      break
+    }
+    
+    # --- BOTTOM HALF ---
+    target_to_win <- if (inning >= 9L) (away_runs - home_runs) + 1L else Inf
+    
+    bot_res <- simulate_half_inning(
+      pitcher_cache     = away_pitcher_cache, # Away team pitches
+      common_pitches    = common_pitches,
+      lineup_batter_ids = home_lineup_ids,
+      batter_idx        = home_batter_idx,
+      walkoff_target    = target_to_win,
+      initial_bases     = start_bases
+    )
+    
+    home_runs <- home_runs + bot_res$runs
+    home_batter_idx <- bot_res$next_batter_idx
+    frame_counter <- frame_counter + 1L
+    
+    game_logs[[frame_counter]] <- bot_res$log |>
+      mutate(inning = inning, half = "Bot", .before = 1)
+    
+    if (bot_res$walkoff) {
+      is_walkoff <- TRUE
+      break
+    }
+    
+    # Game completion check
+    if (inning >= 9L && away_runs != home_runs) {
+      break
+    }
+    
+    inning <- inning + 1L
+  }
+  
+  list(
+    away_runs      = away_runs,
+    home_runs      = home_runs,
+    innings_played = inning,
+    walkoff        = is_walkoff,
+    winner         = ifelse(home_runs > away_runs, "Home", "Away"),
+    log            = bind_rows(game_logs)
+  )
 }
 
