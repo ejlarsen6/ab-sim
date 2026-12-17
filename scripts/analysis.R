@@ -204,7 +204,8 @@ baseline_half_innings <- map(1:1000, ~ simulate_half_inning(
 
 baseline_ab_log <- map_dfr(baseline_half_innings, "log")
 
-baseline_ab_log |> 
+out_baseline <- 
+  baseline_ab_log |> 
   filter(pa_result != "In_Progress") |> 
   summarize(
     AB = n(),
@@ -226,3 +227,51 @@ baseline_ab_log |>
     OPS = OBP + SLG,
   )
 
+pitcher_counts <- pitch_data_filtered |>
+  mutate(player_id = as.numeric(as.character(pitcher))) |>
+  group_by(player_id) |>
+  summarise(
+    pitches = n(),
+    batters_faced = sum(!is.na(events) & events != ""),
+    .groups = "drop"
+  )
+
+batter_counts <- pitch_data_filtered |>
+  mutate(player_id = as.numeric(as.character(batter))) |>
+  group_by(player_id) |>
+  summarise(
+    pitches_seen = n(),
+    PA = sum(!is.na(events) & events != ""),
+    .groups = "drop"
+  )
+
+p0_model <- as.data.frame(map_dbl(stage1_models, ~mean(
+  predict(.x, newdata = pitch_data_filtered, type = "response", re.form = NA),
+  na.rm = TRUE
+))) |> rownames_to_column(var = "outcome")
+names(p0_model)[2] <- "p0"
+
+pitcher_shifts <- extract_player_ranef(stage1_models, group_var = "pitcher") |> 
+  left_join(p0_model, by = "outcome") |> 
+  mutate(
+    p_i       = stats::plogis(stats::qlogis(p0) + re_logit),
+    shift_pp  = (p_i - p0) * 100
+  )
+
+wide_shifts <- pitcher_shifts |>
+  pivot_wider(
+    id_cols     = player_id,
+    names_from  = outcome,
+    values_from = shift_pp,
+    names_prefix = "shift_"
+  ) |> 
+  left_join(pitcher_counts, by = "player_id") |>
+  filter(pitches >= 300) |>
+  left_join(players, by = join_by(player_id == key_mlbam)) |> 
+  select(name_full, everything())
+
+foul_highest <- wide_shifts |> 
+  slice_max(shift_foul, n = 10)
+
+whiff_highest <- wide_shifts |> 
+  slice_max(shift_whiff, n=10)

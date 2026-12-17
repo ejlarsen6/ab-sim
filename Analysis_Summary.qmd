@@ -1,0 +1,35 @@
+---
+title: "Analysis_Summary"
+format: html
+editor: visual
+---
+
+## MLB At-Bat Simulation Engine
+
+```{r, echo=FALSE}
+source("run_pipeline.R")
+```
+
+### 1. Introduction
+
+As part of a sports analytics course this past semester we learned about Markov Chain Monte Carlo simulation and its application to game simulation. This project uses these inspirations to analyze pitch-level game state transitions, fitting hierarchical mixed-effects models using glmmTMB for each next possible game state.
+
+There are three models that take part in the simulation:
+
+1.  **Pitch Selection:** A multinomial model for following pitch type using the count state, and pitcher tendencies
+2.  **Stage 1 (General Pitch Outcome):** Binary models for `ball`, `called_strike`, `swinging_strike`, `foul`, and `hit_into_play` with crossed random intercepts `(1 | pitcher) + (1 | batter)`
+3.  **Stage 2 (Batted Ball Outcomes):** Models the conditional probability of outcomes given the ball is put in play
+
+When we run a baseline 1000 half-inning simulations for the Brewers setting all player random effects to zero, we get the following:
+
+```{r}
+out_baseline
+```
+
+### 2. Full-Game Simulation and Examples
+
+### 3. Player RankingsF
+
+### 4. Conclusion
+
+Further work could use these transition models to investigate pitcher and batter tendencies, as well as examine optimal batting orders. This simulation framework could also be adapted to a Bayesian system to serve as a predictive model for future games/seasons/series, but it simply looks at data from the 2026 MLB season.

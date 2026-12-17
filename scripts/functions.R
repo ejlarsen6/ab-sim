@@ -445,3 +445,17 @@ simulate_full_game <- function(
   )
 }
 
+extract_player_ranef <- function(model_list, group_var = c("pitcher", "batter")) {
+  group_var <- match.arg(group_var)
+  
+  imap_dfr(model_list, function(mod, outcome_name) {
+    re_df <- glmmTMB::ranef(mod)$cond[[group_var]]
+    
+    tibble(
+      player_id = as.numeric(as.character(rownames(re_df))),
+      outcome   = outcome_name,
+      re_logit  = as.numeric(re_df[["(Intercept)"]])
+    )
+  })
+}
+
