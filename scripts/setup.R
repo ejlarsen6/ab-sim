@@ -6,6 +6,7 @@ library(furrr)
 library(RhpcBLASctl)
 library(baseballr)
 library(nnet)
+library(gt)
 
 sc26 <- read_rds('./data/statcast2026.rds')
 

@@ -6,7 +6,8 @@ editor: visual
 
 ## MLB At-Bat Simulation Engine
 
-```{r, echo=FALSE}
+```{r}
+#| include: false
 source("run_pipeline.R")
 ```
 
@@ -20,16 +21,304 @@ There are three models that take part in the simulation:
 2.  **Stage 1 (General Pitch Outcome):** Binary models for `ball`, `called_strike`, `swinging_strike`, `foul`, and `hit_into_play` with crossed random intercepts `(1 | pitcher) + (1 | batter)`
 3.  **Stage 2 (Batted Ball Outcomes):** Models the conditional probability of outcomes given the ball is put in play
 
-When we run a baseline 1000 half-inning simulations for the Brewers setting all player random effects to zero, we get the following:
+When we run a baseline 1000 half-inning simulations for the Athletics setting all player random effects to zero, we get the following:
 
 ```{r}
-out_baseline
+#| echo: false
+round(out_baseline, 3)
 ```
+
+The simulated baseline totals ~(`4,340` AB, `.225` BA, `.309` OBP, `.369` SLG, `.678` OPS) align relatively closely with 2026 Athletics benchmarks (`.245` BA, `.317` OBP, `.400` SLG, `.719` OPS). Although more conservative estimates, these confirm that the simulation is somewhat reflective of real in-game dynamics. The estimates from the simulation are due to Jensen's inequality, as the inverse-logit function is convex for low-probability events like home runs and triples.
 
 ### 2. Full-Game Simulation and Examples
 
-### 3. Player RankingsF
+To simulate full games, we pull the nine players with the most plate appearances to form a sample batting order. These batting orders are constant throughout the game. Base advancement follows what is most typical, with a single advancing a running who is already on base by two bases, and doubles by three bases.
 
-### 4. Conclusion
+After 85 pitches, the starting pitcher is replaced by a randomly sampled pitcher from the bullpen of the defending team. This allows for more accurate game-level performances at the player level, as well as more accurate run scoring trends as the game progresses. If the game is tied after nine innings, we simulate extra innings one at a time, including walk-off logic when necessary.
 
-Further work could use these transition models to investigate pitcher and batter tendencies, as well as examine optimal batting orders. This simulation framework could also be adapted to a Bayesian system to serve as a predictive model for future games/seasons/series, but it simply looks at data from the 2026 MLB season.
+Shown below is the score differential distribution for a sample world series matchup from 2026, simulated 500 times.
+
+```{r}
+#| echo: false
+away_id <- get_player_id("Drew Rasmussen")
+home_id <- get_player_id("Jacob Misiorowski")
+home_team <- "MIL"
+away_team <- "TB"
+away_lineup <- get_team_lineup(away_team, pitch_data_filtered)
+home_lineup <- get_team_lineup(home_team, pitch_data_filtered)
+away_bp_id <- get_team_bullpen_ids(away_team, pitch_data_filtered)[sample.int(9, size = 1)]
+home_bp_id <- get_team_bullpen_ids(home_team, pitch_data_filtered)[sample.int(9, size = 1)]
+
+# Away_pitcher faces home_lineup, home_pitcher faces away_lineup
+away_p_cache <- build_matchup_cache(away_id, home_lineup, pitch_choice_models, stage1_models, stage2_models, pitch_data_filtered, common_pitches)
+home_p_cache <- build_matchup_cache(home_id, away_lineup, pitch_choice_models, stage1_models, stage2_models, pitch_data_filtered, common_pitches)
+away_bp_cache <- build_matchup_cache(
+  pitcher_id          = away_bp_id,
+  lineup_batter_ids   = home_lineup,
+  pitch_choice_models = pitch_choice_models,
+  stage1_models       = stage1_models,
+  stage2_models       = stage2_models,
+  ref_data            = pitch_data_filtered,
+  common_pitches      = common_pitches,
+  baseline            = FALSE
+)
+home_bp_cache <- build_matchup_cache(
+  pitcher_id          = home_bp_id,
+  lineup_batter_ids   = away_lineup,
+  pitch_choice_models = pitch_choice_models,
+  stage1_models       = stage1_models,
+  stage2_models       = stage2_models,
+  ref_data            = pitch_data_filtered,
+  common_pitches      = common_pitches,
+  baseline            = FALSE
+)
+
+set.seed(2026)
+games <- map(1:500, ~ simulate_full_game(
+  away_starter_cache = away_p_cache,
+  home_starter_cache = home_p_cache,
+  away_lineup_ids    = away_lineup,
+  home_lineup_ids    = home_lineup,
+  common_pitches     = common_pitches,
+  away_bullpen_cache = away_bp_cache,
+  home_bullpen_cache = home_bp_cache
+))
+
+diffs <- as_tibble(map_dbl(games, "home_runs") - map_dbl(games, "away_runs"))
+home_scores <- tibble(
+  team = home_team,
+  score = map_dbl(games, "home_runs")
+)
+away_scores <- tibble(
+  team = away_team,
+  score = map_dbl(games, "away_runs")
+)
+total_results <-
+  bind_rows(home_scores, away_scores)
+diffs <-
+  diffs |> 
+  mutate(winner = if_else(value > 0, home_team, away_team),
+         score_diff = value)
+
+ggplot(diffs, aes(x = score_diff, fill = winner)) + 
+  geom_histogram(bins = 20) +
+  scale_fill_manual(
+    values = c("MIL" = "#12284B", "TB" = "#8FBCE6")) +
+  labs(
+    title = "Score Differential Distribution, TB @ MIL",
+    subtitle = "World Series 2026, 500 simulated games. Uses Jacob Misiorowski vs. Drew Rasmussen pitching matchup.",
+    x = "Score Differential (Home - Away)",
+    y = "Count"
+  )
+
+```
+
+
+```{r}
+#| echo: false
+tibble(
+  home_team = home_team,
+  away_team = away_team,
+  home_win_pct  = mean(map_chr(games, "winner") == "Home") * 100,
+  avg_away_runs = mean(map_dbl(games, "away_runs")),
+  avg_home_runs = mean(map_dbl(games, "home_runs")),
+  extra_inn_pct = mean(map_dbl(games, "innings_played") > 9) * 100,
+  walkoff_pct   = mean(map_lgl(games, "walkoff")) * 100
+) |> gt() |> 
+  cols_label(
+    home_team = "Home",
+    away_team = "Away",
+    home_win_pct = "Home Win %",
+    avg_away_runs = "Away Avg. Runs",
+    avg_home_runs = "Home Avg. Runs",
+    extra_inn_pct = "Extra Inning %",
+    walkoff_pct = "Walkoff %"
+  )
+```
+
+Below we take the median game score differential and pull a sample game from this differential to examine the box scores for scoring, batting, and pitching.
+
+```{r}
+#| include: false
+diffs <- diffs |> rownames_to_column(var = "idx")
+med_row <- diffs |> 
+  slice(which.min(abs(score_diff - median(score_diff, na.rm = TRUE))))
+game <- games[as.numeric(med_row$idx)]
+box <- generate_box_score(map_dfr(game, "log"), players, away_team = "TB", home_team = "MIL")
+```
+
+```{r}
+#| echo: false
+box$line_score |> gt() |> tab_header(title = "Line Score")
+```
+
+```{r}
+#| echo: false
+box$batting |> gt() |> tab_header(title = "Batting Box Score")
+```
+
+```{r}
+#| echo: false
+box$pitching |> gt() |> tab_header(title = "Pitching Box Score")
+```
+
+
+### 3. Player Archetype Rankings
+
+After creating our models for each simulation stage, we can inspect the random effect coefficients to see each pitcher's estimated deviation from the league baseline. Here we can see how pitcher skill separate from count state and opponent quality, after converting log-odds to percentage point shifts.
+
+We first look at the top 10 ranked qualifying pitchers (> 150 total pitches) by whiff and command effects, as well as home-run suppression.
+
+```{r}
+#| echo: false
+  p0_s2 <- map_dbl(stage2_models, ~ mean(
+    predict(.x, newdata = pitch_data_filtered, type = "response", re.form = NA),
+    na.rm = TRUE
+  ))
+
+  pitcher_s2_shifts <- extract_player_ranef(stage2_models, group_var = "pitcher") |>
+    mutate(
+      p0       = p0_s2[outcome],
+      p_i      = plogis(qlogis(p0) + re_logit),
+      shift_pp = (p_i - p0) * 100
+    ) |>
+    pivot_wider(
+      id_cols      = player_id,
+      names_from   = outcome,
+      values_from  = shift_pp,
+      names_prefix = "shift_"
+    )
+
+  wide_shifts |>
+    left_join(pitcher_s2_shifts, by = "player_id") |>
+    slice_max(shift_whiff, n = 10, with_ties = FALSE) |>
+    select(
+      name_full, pitches, batters_faced,
+      shift_whiff, shift_ball, shift_called_strike, shift_home_run
+    ) |>
+    gt() |>
+    tab_header(
+      title = "Top 10 Pitchers by Whiff Lift",
+      subtitle = "Opponent- and count-adjusted percentage-point shifts vs. league baseline (min. 300 pitches)"
+    ) |>
+    tab_spanner(label = "Sample", columns = c(pitches, batters_faced)) |>
+    tab_spanner(label = "Stage 1: Whiff & Command (pp)", columns = c(shift_whiff, shift_ball, shift_called_strike)) |>
+    tab_spanner(label = "Stage 2: Damage Suppression (pp)", columns = c(shift_home_run)) |>
+    cols_label(
+      name_full = "Pitcher",
+      pitches = "Pitches",
+      batters_faced = "BF",
+      shift_whiff = "Whiff (+)",
+      shift_ball = "Ball (-)",
+      shift_called_strike = "Called Str (+)",
+      shift_home_run = "HR (-)"
+    ) |>
+    fmt_number(columns = c(pitches, batters_faced), decimals = 0) |>
+    fmt_number(
+      columns = c(shift_whiff, shift_ball, shift_called_strike, shift_home_run),
+      decimals = 1,
+      force_sign = TRUE
+    ) |>
+    data_color(
+      columns = c(shift_whiff, shift_called_strike),
+      palette = c("#f0f4f8", "#1f6feb"),
+      na_color = "white"
+    ) |>
+    data_color(
+      columns = c(shift_ball, shift_home_run),
+      palette = c("#1f6feb", "#f0f4f8"),
+      na_color = "white"
+    )
+
+```
+
+We see from the table that Josh Hader, Adrían Morejón, and Jacob Misiorowski are the best at inducing swing-and-misses, though none of the three see called strikes as often as Mason Miller. It's reassuring to our model that we see mostly pitchers here who are recognized as some of the best in the sport (both Cy Young winners are here) although we do see that some pitchers here have significantly pitches thrown, as only Tolle, Schlittler, and Misiorowski are starters.
+
+Shown below are the top ten qualifying ( \> 150 PA) hitters in 2026 by power outcome shifts (`+shift_home_run`, `+shift_double`), as well as plate discipline (`+shift_ball`, `-shift_swinging_strike`).
+
+```{r}
+#| label: tbl-top-batters
+#| tbl-cap: "Top 10 qualifying batters ranked by Stage 2 power alongside plate discipline."
+#| echo: false
+
+p0_s1 <- deframe(p0_model)
+
+batter_s1_wide <- extract_player_ranef(stage1_models, group_var = "batter") |>
+  mutate(
+    p0       = p0_s1[outcome],
+    p_i      = plogis(qlogis(p0) + re_logit),
+    shift_pp = (p_i - p0) * 100
+  ) |>
+  pivot_wider(
+    id_cols      = player_id,
+    names_from   = outcome,
+    values_from  = shift_pp,
+    names_prefix = "shift_"
+  )
+
+batter_s2_wide <- extract_player_ranef(stage2_models, group_var = "batter") |>
+  mutate(
+    p0       = p0_s2[outcome],
+    p_i      = plogis(qlogis(p0) + re_logit),
+    shift_pp = (p_i - p0) * 100
+  ) |>
+  pivot_wider(
+    id_cols      = player_id,
+    names_from   = outcome,
+    values_from  = shift_pp,
+    names_prefix = "shift_"
+  )
+
+batter_s2_wide |>
+  left_join(batter_s1_wide, by = "player_id") |>
+  left_join(batter_counts, by = "player_id") |>
+  left_join(players, by = c("player_id" = "key_mlbam")) |>
+  filter(PA >= 150) |>
+  arrange(desc(shift_home_run), desc(shift_double)) |>
+  slice_head(n = 10) |>
+  select(
+    name_full, PA, pitches_seen,
+    shift_home_run, shift_double, shift_ball, shift_whiff
+  ) |>
+  gt() |>
+  tab_header(
+    title = "Top 10 Batters by Batted-Ball Power",
+    subtitle = "Opponent- and count-adjusted percentage-point shifts vs. league baseline (min. 150 PA)"
+  ) |>
+  tab_spanner(label = "Sample", columns = c(PA, pitches_seen)) |>
+  tab_spanner(label = "Stage 2: Batted-Ball Power (pp)", columns = c(shift_home_run, shift_double)) |>
+  tab_spanner(label = "Stage 1: Plate Discipline (pp)", columns = c(shift_ball, shift_whiff)) |>
+  cols_label(
+    name_full = "Batter",
+    PA = "PA",
+    pitches_seen = "Pitches",
+    shift_home_run = "HR (+)",
+    shift_double = "2B (+)",
+    shift_ball = "Ball (+)",
+    shift_whiff = "Whiff (-)"
+  ) |>
+  fmt_number(columns = c(PA, pitches_seen), decimals = 0) |>
+  fmt_number(
+    columns = c(shift_home_run, shift_double, shift_ball, shift_whiff),
+    decimals = 1,
+    force_sign = TRUE
+  ) |>
+  data_color(
+    columns = c(shift_home_run, shift_double, shift_ball),
+    palette = c("#f0f4f8", "#1f6feb"),
+    na_color = "white"
+  ) |>
+  data_color(
+    columns = shift_whiff,
+    palette = c("#1f6feb", "#f0f4f8"),
+    na_color = "white"
+  )
+```
+
+On the batters side, we observe that Munetaka Murakami has the highest propensity for home runs, despite finishing the season with 10 fewer than both Kyle Schwarber and Pete Crowe-Armstrong. As far as plate discipline, Murakami also draws more balls than both Schwarber and PCA but whiffs more frequently.  
+
+### 4. Conclusions
+
+By using our hierarchical model design, we are able to reproduce somewhat realistic game environments while incorporating player-specific tendencies in the simulation. This provides a slightly more nuanced approach to full-game simulation than general team or league-wide game state attributes, however it does make some limiting assumptions. Firstly, we omit some outcomes like hit-by-pitches, fielding errors, and stolen bases. These events can have significant effects on eventual scoring outcomes outside of what we choose to simulate here. Another major limitation is the use of a random bullpen, which eliminates situation-based use of certain relievers or closers.
+
+Further work could use these transition models to investigate pitcher and batter tendencies, as well as examine optimal batting orders. This simulation framework could also be adapted to a Bayesian system to serve as a predictive model for future games/seasons/series, but it simply looks at data from the 2026 MLB season. There are also some natural extensions like including pitcher-batter handedness interactions, pitcher (and batter) fatigue for bullpen inclusion, and base runner random effects.
