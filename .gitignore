@@ -5,4 +5,5 @@
 data/*.rds
 outputs/
 .Rproj.user
+Analysis_Summary_files/
 
