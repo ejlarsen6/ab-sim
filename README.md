@@ -1,16 +1,18 @@
-# Baseball At-Bat Simulation Engine
+# Baseball Full-Game Simulation Engine
 
-A high-performance Monte Carlo simulation engine built in R that uses pitch-by-pitch Statcast data to analyze pitcher tendencies, sequencing strategies, and macro at-bat outcomes ($K\%$, $BB\%$, $\text{Hit}\%$, $\text{Out}\%$).
+A hierarchical Monte Carlo baseball simulation engine built in R that uses pitch-by-pitch Statcast data and `glmmTMB` mixed-effects models to simulate full games, quantify opponent-adjusted player talent, and includes a Quarto report with sample box scores and leaderboards.
 
 ---
 
 ## Project Overview
 
-This project simulates baseball at-bats at the pitch level using a two-stage stochastic decision framework:
-1. **Pitch Selection:** Models what pitch a specific pitcher chooses based on the complete game state.
-2. **Pitch Outcome:** Models the result of that pitch (called strike, whiff, ball, foul, hit, or in-play out).
+This project models baseball at the pitch and plate-appearance level using a three-stage stochastic pipeline:
 
-To achieve high-speed Monte Carlo simulations without computational bottlenecks, the engine precomputes state transition probabilities into a matchup lookup cache before executing batch simulations.
+1. **Pitch Selection:** Models pitch-type probabilities conditioned on count state and personal pitcher arsenal (with optional masking for non-baseline matchups).
+2. **Stage 1 — Discipline & Contact:** Binary `glmmTMB` models predicting `ball`, `called_strike`, `whiff` (swinging strike), `foul`, and `in_play`.
+3. **Stage 2 — Batted-Ball Outcomes:** Conditional models predicting `single`, `double`, `triple`, `home_run`, and `field_out` on balls in play.
+
+To make Monte Carlo runs faster, matchup transition grids are pre-computed via `build_matchup_cache()` before simulating half-innings and full games.
 
 ---
 
@@ -21,13 +23,13 @@ baseball-simulation-engine/
 │
 ├── data/                      # Local data directory (statcast2026.rds)
 ├── scripts/                   # Modular R pipeline
-│   ├── setup.R             # Environment setup, data cleaning, state engineering
-│   ├── models.R            # glmmTMB 1-vs-rest model fitting
-│   ├── functions.R         # Precomputed cache builder & simulation logic
-│   ├── analysis.R          # Execution, batch runs, and outcome analysis
-|   └── download_data.R     # Downloads 2026 regular season Statcast data
+│   ├── setup.R                # Environment setup, data cleaning, state engineering
+│   ├── models.R               # glmmTMB hierarchical model fitting
+│   ├── functions.R            # Cache builder, at-bat/game sims, ranef & box score helpers
+│   ├── analysis.R             # Matchup caches, Monte Carlo runs, calibration & shifts
+│   └── download_data.R        # Downloads 2026 regular season Statcast data
 │
-├── outputs/                   # Generated plots, heatmaps, and summaries
+├── Analysis_Summary.qmd                 # Final Quarto report (architecture, box scores, leaderboards)
 ├── run_pipeline.R             # Master execution script
 ├── .gitignore                 # Excludes large data files and R session caches
 └── README.md                  # Project documentation
@@ -35,12 +37,13 @@ baseball-simulation-engine/
 
 ---
 
-## Model Architecture & Features
+## Model Architecture & Key Features
 
-* **Complete Game-State Context:** Tracks count states (`0-0` to `3-2`), out states (`0-2`), baserunner configurations (`000` to `111`), and previous pitch types for tunneling/sequencing.
-* **Pitcher Random Effects:** Uses `glmmTMB` with `(1 | pitcher)` random intercepts to capture pitcher-specific baselines while training on league-wide data.
-* **1-vs-Rest Binary Classifier Architecture:** Avoids dynamic multinomial complexity by evaluating separate binary logistic regressions normalized into a valid probability distribution.
-* **Precomputed State Cache:** Maps all possible pitch and outcome scenarios upfront to allow thousands of at-bat simulations in seconds.
+- **Crossed Random Effects:** Fits `(1 | pitcher) + (1 | batter)` random intercepts in `glmmTMB` so batter and pitcher effects are separated from count context and opponent quality.
+- **Full-Game & Bullpen Logic:** `simulate_half_inning()` and `simulate_full_game()` track persistent batting orders, base states, extra-inning ghost runners, walk-off targets, and starter pitch counts—transitioning from the starter cache to the bullpen cache once the starter hits the **85-pitch** threshold.
+- **Box Score Generator:** `generate_box_score()` consumes `runs_scored_on_play` and game logs to produce line scores, individual batting lines (with player names), and pitching splits separated by **Starter** and **Bullpen**.
+- **Percentage-Point Leaderboards:** Extracts `ranef()` log-odds offsets (`re_logit`) and converts them into interpretable shifts (`shift_pp`) around league baseline probabilities, formatted with `gt` tables.
+- **ID Normalization & Calibration:** Casts MLBAM IDs with `as.numeric(as.character(...))` to prevent factor-level bugs, and documents `re.form = NA` calibration alongside **Jensen's inequality** on the inverse-logit curve (why `SLG` lags `OBP` more than `OBP` lags league average under zero-offset baselines).
 
 ---
 
@@ -48,15 +51,31 @@ baseball-simulation-engine/
 
 ### Prerequisites
 
-Ensure you have R and the following packages installed:
+Install the required R packages (and Quarto CLI to render `report.qmd`):
+
 ```R
-install.packages(c("tidyverse", "lme4", "purrr", "glmmTMB", "furrr", "RhpcBLASctl"))
+install.packages(c(
+  "tidyverse", "lme4", "purrr", "tidyr", "dplyr",
+  "glmmTMB", "furrr", "RhpcBLASctl", "gt"
+))
 ```
 
-### Running the Engine
+### Running the Engine & Report
 
-1. Place `statcast2026.rds` into the `data/` directory.
-2. Execute the full pipeline via the master script:
-```R
-source("run_pipeline.R")
-```
+1. Place `statcast2026.rds` into `data/`.
+2. Run the pipeline and analysis script:
+   ```R
+   source("run_pipeline.R")
+   source("scripts/analysis.R")
+   ```
+3. Render the Quarto summary report:
+   ```bash
+   quarto render report.qmd
+   ```
+
+---
+
+## Notes & Limitations
+
+- **Current simplifications:** No platoon/handedness interactions, omitted HBP/errors/stolen bases, and representative bullpen IDs rather than full reliever-by-reliever usage systems.
+- **Interpretation guardrails:** Always apply minimum pitch/PA floors before ranking `shift_pp` leaderboards, and keep in mind that per-outcome binary shifts are not constrained to sum to zero across columns.
